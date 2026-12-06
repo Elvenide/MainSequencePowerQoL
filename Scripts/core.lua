@@ -3,7 +3,8 @@
 
 local Core = {}
 
-Core.VERSION = "0.1.3"
+Core.VERSION = "0.1.4"
+Core.DEBUG_DIAG = false
 
 -- Shared Unreal Engine UMG enum constants (replaces magic integer literals across features)
 Core.VIS = {
@@ -55,30 +56,40 @@ function Core.Log(msg)
     print(string.format("[PowerQoL] %s\n", tostring(msg)))
 end
 
+local function isValidObjImpl(obj)
+    local fn = obj.IsValid
+    return type(fn) == "function" and fn(obj) == true
+end
+
 function Core.IsValidObj(obj)
-    if obj == nil then return false end
-    local ok, valid = pcall(function()
-        return type(obj.IsValid) == "function" and obj:IsValid()
-    end)
+    if type(obj) ~= "userdata" then return false end
+    local ok, valid = pcall(isValidObjImpl, obj)
     return ok and valid == true
 end
 
+local function callElemGet(elem)
+    return elem:get()
+end
+
 function Core.UnwrapArrayElem(elem)
-    if elem == nil then return nil end
+    if type(elem) ~= "userdata" then return nil end
+    local okG, val = pcall(callElemGet, elem)
+    if okG and Core.IsValidObj(val) then return val end
     if Core.IsValidObj(elem) then return elem end
-    local ok, val = pcall(function() return elem:get() end)
-    if ok and Core.IsValidObj(val) then return val end
     return nil
+end
+
+local function unwrapStructImpl(val)
+    if type(val.get) == "function" then
+        return val:get()
+    end
+    return val
 end
 
 function Core.UnwrapStruct(val)
     if val == nil then return nil end
-    local ok, inner = pcall(function()
-        if type(val.get) == "function" then
-            return val:get()
-        end
-        return val
-    end)
+    if type(val) ~= "userdata" and type(val) ~= "table" then return val end
+    local ok, inner = pcall(unwrapStructImpl, val)
     if ok and inner ~= nil then return inner end
     return val
 end
@@ -102,15 +113,23 @@ function Core.GetCDO(path)
     return StaticFindObject(path)
 end
 
+local function readFPValueProp(fpNum)
+    return fpNum.Value
+end
+
 function Core.GetFPFloat(fpNum)
     if not fpNum then return 0.0 end
     if type(fpNum) == "number" then return fpNum end
     if type(fpNum) ~= "userdata" then return 0.0 end
-    local okV, raw = pcall(function() return fpNum.Value end)
+    local okV, raw = pcall(readFPValueProp, fpNum)
     if okV and type(raw) == "number" then
         return raw / 65536.0
     end
     return 0.0
+end
+
+local function readFPVectorXYZ(fpVec)
+    return Core.GetFPFloat(fpVec.X), Core.GetFPFloat(fpVec.Y), Core.GetFPFloat(fpVec.Z)
 end
 
 function Core.GetFPVector(fpVec)
@@ -119,19 +138,24 @@ function Core.GetFPVector(fpVec)
         return fpVec.X, fpVec.Y, tonumber(fpVec.Z) or 0.0
     end
     if type(fpVec) ~= "userdata" then return 0.0, 0.0, 0.0 end
-    local okV, x, y, z = pcall(function()
-        return Core.GetFPFloat(fpVec.X), Core.GetFPFloat(fpVec.Y), Core.GetFPFloat(fpVec.Z)
-    end)
+    local okV, x, y, z = pcall(readFPVectorXYZ, fpVec)
     if okV and type(x) == "number" and type(y) == "number" then
         return x, y, tonumber(z) or 0.0
     end
     return 0.0, 0.0, 0.0
 end
 
+local CachedKismetTextLibCDO = nil
+local function convStringToTextImpl(ktl, s)
+    return ktl:Conv_StringToText(s)
+end
+
 function Core.MakeText(str)
-    local ktl = Core.GetCDO(Core.PATHS.KismetTextLibCDO)
-    if Core.IsValidObj(ktl) then
-        local ok, txt = pcall(function() return ktl:Conv_StringToText(str) end)
+    if not Core.IsValidObj(CachedKismetTextLibCDO) then
+        CachedKismetTextLibCDO = Core.GetCDO(Core.PATHS.KismetTextLibCDO)
+    end
+    if Core.IsValidObj(CachedKismetTextLibCDO) then
+        local ok, txt = pcall(convStringToTextImpl, CachedKismetTextLibCDO, str)
         if ok and txt then return txt end
     end
     return FText(str)
@@ -441,7 +465,59 @@ local function GetTrackedWidgetsOfClass(shortClassName)
     return bucket
 end
 
-function Core.IsAnyWidgetClassVisible(shortClassName)
+local function isWidgetInViewportAndVisible(w)
+    return w:IsInViewport() == true and w:IsVisible() == true
+end
+
+local function readShowMouseCursor(pc)
+    return pc.bShowMouseCursor == true
+end
+
+local function PromoteDynamicWidgetWatcher(shortClassName, sampleWidget)
+    if not shortClassName or WatchedWidgetClasses[shortClassName] ~= nil or not Core.IsValidObj(sampleWidget) then
+        return
+    end
+    local okCls, clsPath = pcall(function()
+        local cls = sampleWidget:GetClass()
+        if not Core.IsValidObj(cls) then return nil end
+        local full = cls:GetFullName()
+        return type(full) == "string" and (full:match("^%S+ (.+)$") or full) or nil
+    end)
+    if not okCls or not clsPath or clsPath == "" then return end
+    WATCHED_WIDGET_CLASS_PATHS[shortClassName] = clsPath
+    WatchedWidgetClasses[shortClassName] = WatchedWidgetClasses[shortClassName] or {}
+    local key = "__core_track_" .. shortClassName
+    if not WatchedWidgetClasses[shortClassName][key] then
+        WatchedWidgetClasses[shortClassName][key] = true
+        table.insert(WatchedWidgetClasses[shortClassName], function(nw)
+            TrackWidgetInstance(shortClassName, nw)
+        end)
+    end
+    TrackWidgetInstance(shortClassName, sampleWidget)
+    SeededWidgetClasses[shortClassName] = true
+    if not TargetedWidgetWatchersRegistered[clsPath] then
+        TargetedWidgetWatchersRegistered[clsPath] = true
+        local targetShort = shortClassName
+        pcall(NotifyOnNewObject, clsPath, function(widget)
+            if not Core.IsValidObj(widget) then return end
+            if IsInGameThread() then
+                ExecuteInGameThreadAfterFrames(1, function()
+                    if Core.IsValidObj(widget) then
+                        Core.DispatchWidgetConstructed(widget, targetShort)
+                    end
+                end)
+            else
+                ExecuteInGameThread(function()
+                    if Core.IsValidObj(widget) then
+                        Core.DispatchWidgetConstructed(widget, targetShort)
+                    end
+                end)
+            end
+        end)
+    end
+end
+
+function Core.IsAnyWidgetClassVisible(shortClassName, pcOpt)
     local isTrackedClass = (WatchedWidgetClasses[shortClassName] ~= nil)
     if isTrackedClass then
         local bucket = GetTrackedWidgetsOfClass(shortClassName)
@@ -450,9 +526,8 @@ function Core.IsAnyWidgetClassVisible(shortClassName)
             if not Core.IsValidObj(w) then
                 bucket[addr] = nil
             else
-                local okInVp, inVp = pcall(function() return w:IsInViewport() end)
-                local okVis, vis = pcall(function() return w:IsVisible() end)
-                if okInVp and inVp and okVis and vis then
+                local okVis, vis = pcall(isWidgetInViewportAndVisible, w)
+                if okVis and vis then
                     return true
                 end
             end
@@ -460,12 +535,22 @@ function Core.IsAnyWidgetClassVisible(shortClassName)
         return false
     end
 
-    -- Non-tracked singleton modal popups (only queried on hotkey press): use FindFirstOf instead of FindAllOf
+    -- Interactive modal popups always show the mouse cursor; skip expensive GUObjectArray FindFirstOf
+    -- miss scans during normal cursor-hidden gameplay!
+    local pc = Core.IsValidObj(pcOpt) and pcOpt or Core.GetLocalPlayerController()
+    if Core.IsValidObj(pc) then
+        local okC, showCursor = pcall(readShowMouseCursor, pc)
+        if okC and not showCursor then
+            return false
+        end
+    end
+
+    -- Non-tracked singleton modal popups (only queried when cursor UI is active): promote to NotifyOnNewObject once seen
     local ok, w = pcall(FindFirstOf, shortClassName)
     if not ok or not Core.IsValidObj(w) then return false end
-    local okInVp, inVp = pcall(function() return w:IsInViewport() end)
-    local okVis, vis = pcall(function() return w:IsVisible() end)
-    return (okInVp and inVp and okVis and vis) == true
+    PromoteDynamicWidgetWatcher(shortClassName, w)
+    local okVis, vis = pcall(isWidgetInViewportAndVisible, w)
+    return (okVis and vis) == true
 end
 
 -- Returns true if any blocking UI menu, modal popup, chat, keybind selector, or native CurrentWindow is open.
@@ -473,23 +558,29 @@ function Core.IsAnyBlockingMenuOpen(pc)
     if Core.IsSelectingAnyRegisteredKeybind and Core.IsSelectingAnyRegisteredKeybind() then
         return true
     end
+    local curPC = Core.IsValidObj(pc) and pc or Core.GetLocalPlayerController()
     for _, clsName in ipairs({
         "WBP_SettingsMenu_C",
         "WBP_PauseMenu_C",
         "WBP_MainMenu_C",
+    }) do
+        if Core.IsAnyWidgetClassVisible(clsName, curPC) then
+            return true
+        end
+    end
+    if Core.IsValidObj(curPC) then
+        local widgetSub = Core.GetWorldSubsystem(curPC, Core.PATHS.WidgetSubsystemClass)
+        if Core.IsValidObj(widgetSub) and Core.IsValidObj(widgetSub.CurrentWindow) then
+            return true
+        end
+    end
+    for _, clsName in ipairs({
         "WBP_ConfirmationPopup_C",
         "WBP_Confirmation_Popup_C",
         "WBP_RenamePopup_C",
         "WBP_ElevatorConfig_C",
     }) do
-        if Core.IsAnyWidgetClassVisible(clsName) then
-            return true
-        end
-    end
-    local curPC = Core.IsValidObj(pc) and pc or Core.GetLocalPlayerController()
-    if Core.IsValidObj(curPC) then
-        local widgetSub = Core.GetWorldSubsystem(curPC, Core.PATHS.WidgetSubsystemClass)
-        if Core.IsValidObj(widgetSub) and Core.IsValidObj(widgetSub.CurrentWindow) then
+        if Core.IsAnyWidgetClassVisible(clsName, curPC) then
             return true
         end
     end
@@ -922,13 +1013,20 @@ local function IsAnyClassInstanceFocused(shortClassName, pc)
     return false
 end
 
+local ModalWithoutTextInputCheckers = {}
+
+function Core.RegisterModalWithoutTextInput(checkFn)
+    if type(checkFn) == "function" then
+        table.insert(ModalWithoutTextInputCheckers, checkFn)
+    end
+end
+
+local function readChatIsOpen(chat)
+    return chat.IsOpen == true
+end
+
 function Core.IsAnyTextInputFocused()
     if IsAnyTrackedTextInputFocused() then
-        return true
-    end
-    if Core.IsAnyWidgetClassVisible("WBP_RenamePopup_C")
-        or Core.IsAnyWidgetClassVisible("WBP_ElevatorConfig_C")
-    then
         return true
     end
     local chatBucket = GetTrackedWidgetsOfClass("WBP_Chat_C")
@@ -937,14 +1035,31 @@ function Core.IsAnyTextInputFocused()
             if not Core.IsValidObj(chat) then
                 chatBucket[addr] = nil
             else
-                local okOpen, isOpen = pcall(function() return chat.IsOpen == true end)
+                local okOpen, isOpen = pcall(readChatIsOpen, chat)
                 if okOpen and isOpen then
                     return true
                 end
             end
         end
     end
+    for i = 1, #ModalWithoutTextInputCheckers do
+        local okM, active = pcall(ModalWithoutTextInputCheckers[i])
+        if okM and active == true then
+            return false
+        end
+    end
     local pc = Core.GetLocalPlayerController()
+    if Core.IsValidObj(pc) then
+        local okC, showCursor = pcall(readShowMouseCursor, pc)
+        if okC and not showCursor then
+            return false
+        end
+    end
+    if Core.IsAnyWidgetClassVisible("WBP_RenamePopup_C", pc)
+        or Core.IsAnyWidgetClassVisible("WBP_ElevatorConfig_C", pc)
+    then
+        return true
+    end
     if IsAnyClassInstanceFocused("WBP_TextInput_C", pc) then
         return true
     end
@@ -984,7 +1099,10 @@ function Core.PruneAllCaches()
                 bucket[addr] = nil
             end
         end
-        SeededWidgetClasses[clsName] = nil
+        local watchedPath = WATCHED_WIDGET_CLASS_PATHS[clsName]
+        if not (watchedPath and TargetedWidgetWatchersRegistered[watchedPath]) then
+            SeededWidgetClasses[clsName] = nil
+        end
     end
     SuppressedCharacterInput = false
     SuppressedCharacterInputPC = nil
