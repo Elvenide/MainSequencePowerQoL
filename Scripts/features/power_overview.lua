@@ -119,7 +119,7 @@ local function TogglePowerOverview()
     end
 
     -- Prevent opening Power Management while on a ship (only supported on stations)
-    local inStation = StationData.IsPlayerInStation(pc)
+    local inStation = StationData.IsPlayerInStationFast(pc)
     if not inStation then
         Core.Log("TogglePowerOverview: blocked (player is not on a station)")
         return
@@ -572,7 +572,14 @@ function Feature.OnClientRestart()
     ExecuteInGameThreadWithDelay(500, function() SyncIMCSystemBinding(true) end)
 end
 
+function Feature.OnMapLoad()
+    StationData.InvalidateCaches()
+    HudIndicator.PruneCaches()
+    InjectedOverviews = {}
+end
+
 function Feature.PruneCaches()
+    HudIndicator.PruneCaches()
     for addr, st in pairs(InjectedOverviews) do
         if not Core.IsValidObj(st.Bar1) then
             InjectedOverviews[addr] = nil
