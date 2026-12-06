@@ -291,15 +291,13 @@ local CachedStationWallsByKey = {} -- stationKey -> { count = n, walls = { ... }
 local CachedWallAnchors = {}       -- addr -> { obj, addr, clsPath }
 local CachedWallPropNames = {}     -- "clsPath:offset" -> propName
 local CachedWallPropCount = 0
-local MAX_WALL_CUSTOM_PROPS = 18000
+local MAX_WALL_CUSTOM_PROPS = 60000
 local StructColliderPropsState = nil -- nil = untested, true = supported, false = unsupported
 
-local ALLOWED_NATIVE_WALL_ANCHOR_CLASSES = {
-    ["/Script/MainSequence.CharacterCollisionEnvironment"] = true,
-    ["/Script/MainSequence.StationObject"] = true,
-    ["/Script/Engine.GameInstance"] = true,
-    ["/Script/Engine.LocalPlayer"] = true,
-    ["/Script/Engine.GameViewportClient"] = true,
+local DISALLOWED_WALL_ANCHOR_CLASSES = {
+    ["/Script/CoreUObject.Object"] = true,
+    ["/Script/Engine.Actor"] = true,
+    ["/Script/Engine.ActorComponent"] = true,
 }
 
 local function TryEnsureStructColliderProps(cols, refCid1)
@@ -426,7 +424,7 @@ local function OpenStationWallColliderReader(station)
         local okF, full = pcall(function() return cls:GetFullName() end)
         if not okF or type(full) ~= "string" then return nil end
         local cp = full:match("^%S+ (.+)$") or full
-        if cp and cp:sub(1, 8) == "/Script/" and ALLOWED_NATIVE_WALL_ANCHOR_CLASSES[cp] then
+        if cp and cp:sub(1, 8) == "/Script/" and not DISALLOWED_WALL_ANCHOR_CLASSES[cp] then
             local entry = { obj = obj, addr = addr, clsPath = cp }
             CachedWallAnchors[addr] = entry
             return entry
@@ -453,24 +451,36 @@ local function OpenStationWallColliderReader(station)
         end
     end
     if not anchor then
-        for _, singletonCls in ipairs({ "GameInstance", "LocalPlayer", "GameViewportClient" }) do
-            local okF, obj = pcall(FindFirstOf, singletonCls)
-            if okF and Core.IsValidObj(obj) then
-                local e = recordNativeAnchor(obj)
-                if fitsRange(e) then anchor = e break end
+        for _, searchCls in ipairs({
+            "CharacterCollisionEnvironment", "GameInstance", "LocalPlayer", "GameViewportClient",
+            "DMSWorldSubsystem", "DMSWorld", "World", "Level", "StationObject", "DMSObject",
+            "Inventory", "PowerGrid", "BoxComponent", "StaticMeshComponent",
+        }) do
+            local okL, list = pcall(FindAllOf, searchCls)
+            if okL and list then
+                for i = 1, #list do
+                    local obj = list[i]
+                    if Core.IsValidObj(obj) then
+                        local addr = obj:GetAddress()
+                        if type(addr) == "number" then
+                            local dMin = dataAddr - addr
+                            local dMax = maxByteAddr - addr
+                            if dMin >= 0 and dMax >= 0 and dMax <= 0x7FFFFFFF then
+                                local e = recordNativeAnchor(obj)
+                                if e then
+                                    anchor = e
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
             end
+            if anchor then break end
         end
     end
     if not anchor then
-        local okS, stList = pcall(FindAllOf, "StationObject")
-        if okS and stList then
-            for i = 1, #stList do
-                local e = recordNativeAnchor(stList[i])
-                if fitsRange(e) then anchor = e break end
-            end
-        end
-    end
-    if not anchor then
+        Core.Log(string.format("[StationData] WallColliders skipped: no native /Script/ anchor within +2GB below 0x%X (num=%d)", dataAddr, num))
         return nil, nil, "no_anchor"
     end
 
@@ -499,8 +509,11 @@ local function OpenStationWallColliderReader(station)
 
     local rawCid1 = readIntAt(dataAddr + 0x18)
     if refCid1 ~= nil and rawCid1 ~= refCid1 then
+        Core.Log(string.format("[StationData] WallColliders cid_mismatch (%s != %s) anchor=%s num=%d",
+            tostring(rawCid1), tostring(refCid1), tostring(anchor.clsPath), num))
         return nil, nil, string.format("cid_mismatch(%s!=%s)", tostring(rawCid1), tostring(refCid1))
     end
+    Core.Log(string.format("[StationData] WallColliders reader ready: anchor=%s num=%d", tostring(anchor.clsPath), num))
 
     local function readColliderBoxOffset(i)
         local elemAddr = dataAddr + (i - 1) * COLLIDER_STRIDE
@@ -1727,17 +1740,8 @@ function StationData.BuildStationFloorMap(station, walkFrame, playerX, playerY, 
                     end
                 end
 
-                local scale = 1.0
-                if reader.maxAbs > 1000000.0 then
-                    scale = 1.0 / 65536.0
-                    if (reader.maxAbs * scale) < 260.0 then
-                        scale = scale * 100.0
-                    end
-                elseif reader.maxAbs > 100000.0 then
-                    scale = 0.1
-                elseif reader.maxAbs > 0.0 and reader.maxAbs < 260.0 then
-                    scale = 50.0
-                end
+                -- FCharacterCollider Min/Max are always Q16.16 fixed-point meters -> convert directly to cm
+                local scale = 100.0 / 65536.0
                 wallDiagScale = scale
                 wallDiagStatus = "ok"
 
@@ -2336,15 +2340,8 @@ function StationData.BuildStationFloorMapAsync(station, walkFrame, playerX, play
                 return
             end
 
-            local scale = 1.0
-            if ws.maxAbs > 1000000.0 then
-                scale = 1.0 / 65536.0
-                if (ws.maxAbs * scale) < 260.0 then scale = scale * 100.0 end
-            elseif ws.maxAbs > 100000.0 then
-                scale = 0.1
-            elseif ws.maxAbs > 0.0 and ws.maxAbs < 260.0 then
-                scale = 50.0
-            end
+            -- FCharacterCollider Min/Max are always Q16.16 fixed-point meters -> convert directly to cm
+            local scale = 100.0 / 65536.0
 
             local extractedWalls = {}
             for _, rb in ipairs(ws.rawBoxes) do
