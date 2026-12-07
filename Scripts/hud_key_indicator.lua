@@ -137,7 +137,8 @@ end
 
 function HudKeyIndicator.Create(def)
     local inst = {}
-    local trackedByHud = {} -- hudAddr -> { Icon, IconAddr, KeyText, LastVis, LastKeyStr }
+    local trackedByHud = {}  -- hudAddr -> { Icon, IconAddr, KeyText, LastVis, LastKeyStr }
+    local trackedByIcon = {} -- iconAddr -> entry (O(1) RefreshVisible lookup)
     local cachedTex = nil
     local texCooldown = nil
     local pollActive = false
@@ -175,10 +176,11 @@ function HudKeyIndicator.Create(def)
     local function ShouldShowIndicator()
         local pc = Core.GetLocalPlayerController()
         if not Core.IsValidObj(pc) then return false end
-        local playerObj = pc.PlayerObject
-        local piloting = Core.IsValidObj(playerObj) and Core.IsValidObj(playerObj.PilotedShip)
-        if piloting then return false end
-        local inStation = StationData.IsPlayerInStation(pc)
+        if StationData.IsPlayerInStationFast then
+            local inSt = StationData.IsPlayerInStationFast(pc)
+            return inSt == true
+        end
+        local inStation = StationData.IsPlayerInStation(pc, true)
         return inStation == true
     end
 
@@ -204,6 +206,7 @@ function HudKeyIndicator.Create(def)
                         pcall(function() entry.KeyText:SetText(Core.MakeText(keyStr)) end)
                     end
                 else
+                    if entry.IconAddr then trackedByIcon[entry.IconAddr] = nil end
                     trackedByHud[addr] = nil
                 end
             end
@@ -230,6 +233,12 @@ function HudKeyIndicator.Create(def)
         if not Core.IsValidObj(container) then return end
 
         local okPC, owningPC = pcall(function() return hud:GetOwningPlayer() end)
+        if okPC and Core.IsValidObj(owningPC) and owningPC.IsLocalPlayerController then
+            local okLoc, isLoc = pcall(function() return owningPC:IsLocalPlayerController() end)
+            if okLoc and not isLoc then
+                return
+            end
+        end
         local pc = (okPC and Core.IsValidObj(owningPC)) and owningPC or Core.GetLocalPlayerController()
         local outer = Core.GetWidgetOuter(hud)
         local padL, padR, padT, padB, nudgeX, nudgeY, refVAlign = ReadHudRowMetrics(hud)
@@ -319,6 +328,7 @@ function HudKeyIndicator.Create(def)
         end
 
         trackedByHud[addr] = entry
+        trackedByIcon[entry.IconAddr] = entry
         StartPoll()
     end
 
@@ -338,6 +348,7 @@ function HudKeyIndicator.Create(def)
                     end
                 end)
             else
+                if entry.IconAddr then trackedByIcon[entry.IconAddr] = nil end
                 trackedByHud[addr] = nil
             end
         end
@@ -350,26 +361,28 @@ function HudKeyIndicator.Create(def)
             function(Context)
                 local iconW = Context:get()
                 if not Core.IsValidObj(iconW) then return end
-                local iconAddr = iconW:GetAddress()
-                for _, entry in pairs(trackedByHud) do
-                    if entry.IconAddr == iconAddr then
-                        pcall(function()
-                            local show = ShouldShowIndicator()
-                            iconW:SetVisibility(show and 0 or 1)
-                            entry.LastVis = show and 0 or 1
-                            local kt = entry.KeyText
-                            if not Core.IsValidObj(kt) and Core.IsValidObj(iconW.WBP_InputKey) then
-                                kt = iconW.WBP_InputKey.WBP_Text
-                                entry.KeyText = kt
-                            end
-                            if Core.IsValidObj(kt) then
-                                local keyStr = GetFormattedKeybind(def.ConfigKey, def.DefaultKey)
+                local entry = trackedByIcon[iconW:GetAddress()]
+                if entry and Core.IsValidObj(entry.Icon) then
+                    pcall(function()
+                        local show = ShouldShowIndicator()
+                        local targetVis = show and 0 or 1
+                        if entry.LastVis ~= targetVis then
+                            iconW:SetVisibility(targetVis)
+                            entry.LastVis = targetVis
+                        end
+                        local kt = entry.KeyText
+                        if not Core.IsValidObj(kt) and Core.IsValidObj(iconW.WBP_InputKey) then
+                            kt = iconW.WBP_InputKey.WBP_Text
+                            entry.KeyText = kt
+                        end
+                        if Core.IsValidObj(kt) then
+                            local keyStr = GetFormattedKeybind(def.ConfigKey, def.DefaultKey)
+                            if entry.LastKeyStr ~= keyStr then
                                 kt:SetText(Core.MakeText(keyStr))
                                 entry.LastKeyStr = keyStr
                             end
-                        end)
-                        return
-                    end
+                        end
+                    end)
                 end
             end
         )
@@ -398,6 +411,7 @@ function HudKeyIndicator.Create(def)
     function inst.PruneCaches()
         for addr, entry in pairs(trackedByHud) do
             if not Core.IsValidObj(entry.Icon) then
+                if entry.IconAddr then trackedByIcon[entry.IconAddr] = nil end
                 trackedByHud[addr] = nil
             end
         end
