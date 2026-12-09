@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="icon.png" alt="Elvenide's Power QoL" width="128" height="128" />
+</p>
+
 # Elvenide's Power QoL
 
 **Elvenide's Power QoL** is a power-management quality-of-life mod for **Main Sequence** adding a station-wide Power Overview hotkey, colored satisfaction progress bars, and Ship/Station Designer power stats, built with UE4SS Lua.
