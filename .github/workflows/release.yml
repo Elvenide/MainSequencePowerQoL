@@ -49,7 +49,7 @@ jobs:
         env:
           OUTPUT: CHANGELOG_RELEASE.md
 
-      - name: Package mod zip and manifest.txt
+      - name: Package mod zip, manifest.txt, and e3.yml
         if: steps.version.outputs.exists == 'false'
         run: |
           VERSION="${{ steps.version.outputs.version }}"
@@ -77,8 +77,32 @@ jobs:
           size=${SIZE}
           EOF
 
-          ls -lh "${ZIP_NAME}" manifest.txt
+          cat > e3.yml <<EOF
+          name: "Elvenide's Power QoL"
+          version: "${VERSION}"
+          game-versions:
+            - ">= 0.1.0.114"
+          zip: "${ZIP_NAME}"
+          sha-256: "${SHA256}"
+          size: ${SIZE}
+          description: "Power-management QoL mod adding a station-wide Power Overview hotkey, colored satisfaction progress bars, and Ship/Station Designer power stats."
+          icon: "icon.png"
+          authors:
+            - "Elvenide"
+          preserve-files:
+            - "*.ini"
+            - "config.json"
+            - "*.log"
+          EOF
+          if [ -s CHANGELOG_RELEASE.md ]; then
+            echo "changelog: |" >> e3.yml
+            sed 's/^/  /' CHANGELOG_RELEASE.md >> e3.yml
+          fi
+
+          ls -lh "${ZIP_NAME}" manifest.txt e3.yml icon.png
           cat manifest.txt
+          echo "--- e3.yml ---"
+          cat e3.yml
 
       - name: Build GitHub Release notes
         if: steps.version.outputs.exists == 'false'
@@ -109,6 +133,8 @@ jobs:
           name: Elvenide's Power QoL v${{ steps.version.outputs.version }}
           body_path: RELEASE_NOTES.md
           files: |
+            e3.yml
+            icon.png
             manifest.txt
             Elvenides-Power-QoL-v${{ steps.version.outputs.version }}.zip
           make_latest: true
